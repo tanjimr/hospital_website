@@ -10,4 +10,14 @@ python -c "import app; c=app.db().cursor(); c.execute('SELECT COUNT(*) AS n FROM
 and open 
 http://127.0.0.1:8000
 
+if you want to clone it and run your own database here is the envo setup example 
+
+DB_HOST=gateway01.your-region.prod.aws.tidbcloud.com
+DB_PORT=4000
+DB_USER=yourprefix.root
+DB_PASSWORD=your_password
+DB_NAME=hospital_db
+SECRET_KEY=change-this-to-a-long-random-text
+
+
 
