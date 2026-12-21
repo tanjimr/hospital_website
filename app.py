@@ -1,104 +1,439 @@
-import os, re, sys, json, csv, io, hashlib, secrets, logging
-from datetime import datetime as DT, timedelta as TD
-import pymysql, certifi
+import csv
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import secrets
+from datetime import datetime as DT
+from datetime import timedelta as TD
+
+import certifi
+import pymysql
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request, HTTPException, Body
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import Response
-from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
-logging.basicConfig(filename='audit.log', level=logging.INFO, format='%(asctime)s %(message)s')
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)),'.env'))
+
+logging.basicConfig(
+    filename="audit.log",
+    level=logging.INFO,
+    format="%(asctime)s %(message)s",
+)
+
+load_dotenv(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+)
+
+
 def db():
-    host=os.getenv('DB_HOST','localhost')
-    cfg=dict(host=host, port=int(os.getenv('DB_PORT','4000')), user=os.getenv('DB_USER','root'), password=os.getenv('DB_PASSWORD',''),
-        database=os.getenv('DB_NAME','hospital_db'), cursorclass=pymysql.cursors.DictCursor, connect_timeout=15)
-    if host not in('localhost','127.0.0.1'):  # TiDB Cloud needs a verified TLS connection
-        cfg.update(ssl_ca=os.getenv('DB_CA') or certifi.where(), ssl_verify_cert=True, ssl_verify_identity=True)
-    return pymysql.connect(**cfg)
-def q(c, sql, a=()):
-    c.execute(sql, a); return c.fetchall()
-def one(c, sql, a=()):
-    r=q(c,sql,a); return r[0] if r else None
-def bad(msg, code=400): raise HTTPException(code, msg)
+    """Create a database connection."""
+    host = os.getenv("DB_HOST", "localhost")
+    config = {
+        "host": host,
+        "port": int(os.getenv("DB_PORT", "4000")),
+        "user": os.getenv("DB_USER", "root"),
+        "password": os.getenv("DB_PASSWORD", ""),
+        "database": os.getenv("DB_NAME", "hospital_db"),
+        "cursorclass": pymysql.cursors.DictCursor,
+        "connect_timeout": 15,
+    }
 
-SHIFT=['MORNING','EVENING','NIGHT']; GROUPS=['A+','A-','B+','B-','AB+','AB-','O+','O-']; SEX=['Male','Female']
-D='ref:departments'; P='ref:patients'; DR='ref:doctors'
-# table: (primary key, id prefix, date column, fields)
-T={
-'patients':('patient_id','PAT',None,dict(name='text',gender=SEX,age='int',phone='tel',blood_group=GROUPS,is_blood_donor='bool')),
-'appointments':('appointment_id','APT','appointment_date',dict(patient_id=P,dept_id=D,doctor_id=DR,appointment_date='datetime',status=['SCHEDULED','COMPLETED','CANCELLED','NO_SHOW'])),
-'admissions':('admission_id','ADM','admission_date',dict(patient_id=P,dept_id=D,doctor_id=DR,admission_date='datetime')),
-'discharges':('discharge_id','DIS','discharge_date',dict(admission_id='ref:admissions',discharge_date='datetime',summary='text')),
-'births':('birth_id','BIR','birth_date',dict(mother_patient_id=P,dept_id=D,birth_date='datetime',baby_gender=SEX,weight_kg='number')),
-'deaths':('death_id','DTH','death_date',dict(patient_id=P,admission_id='ref:admissions',death_date='datetime',cause='text')),
-'blood_bank':('blood_bank_id','BLD','collected_at',dict(donor_patient_id=P,bags_count='int',collected_at='datetime',status=['AVAILABLE','USED','EXPIRED'])),
-'billing':('bill_id','BIL','billed_at',dict(source_type=['APPOINTMENT','BIRTH','DEATH','DISCHARGE'],source_id='text',amount_bdt='number',payment_status=['PENDING','PARTIAL','PAID'])),
-'departments':('dept_id','DEP',None,dict(name='text',floor='int',is_clinical='bool')),
-'doctors':('doctor_id','DOC',None,dict(name='text',dept_id=D,specialization='text',phone='tel')),
-'nurses':('nurse_id','NUR',None,dict(name='text',dept_id=D,shift=SHIFT,phone='tel')),
-'staff':('staff_id','STF',None,dict(name='text',dept_id=D,role='text',shift=SHIFT+['FULL_TIME'],phone='tel'))}
-ALL=list(T)
-ROLES={ # (can view, can create/update)
-'admin':(ALL,ALL),
-'manager':(ALL,['departments','doctors','nurses','staff']),
-'receptionist':(['patients','appointments','admissions','doctors','departments'],['patients','appointments','admissions']),
-'doctor':(['patients','appointments','admissions','discharges','births','deaths','doctors','departments'],['discharges','births','deaths']),
-'nurse':(['patients','admissions','births','blood_bank','doctors','departments'],['births','blood_bank']),
-'accountant':(['billing','patients'],['billing'])}
+    # TiDB Cloud requires a verified TLS connection.
+    if host not in ("localhost", "127.0.0.1"):
+        config.update(
+            ssl_ca=os.getenv("DB_CA") or certifi.where(),
+            ssl_verify_cert=True,
+            ssl_verify_identity=True,
+        )
 
-def hashpw(p,salt): return hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),200000).hex()
-def users(): return json.load(open('users.json')) if os.path.exists('users.json') else {}
+    return pymysql.connect(**config)
 
-app=FastAPI(docs_url=None, redoc_url=None)
-app.add_middleware(SessionMiddleware, secret_key=os.getenv('SECRET_KEY') or secrets.token_hex(32), same_site='strict', max_age=8*3600)
-def me(r):
-    u=r.session.get('user')
-    if not u or u not in users(): bad('Please sign in',401)
-    return u, ROLES[users()[u]['role']]
-def need(r,t,write=False):
-    u,perm=me(r)
-    if t not in T or t not in perm[write]: bad('Your role cannot do this',403)
-    return u
 
-@app.post('/api/login')
-def login(r:Request, b:dict=Body(...)):
-    u=users().get(b.get('username',''))
-    if not u or not secrets.compare_digest(hashpw(str(b.get('password','')),u['salt']),u['hash']): bad('Wrong username or password',401)
-    r.session['user']=b['username']; return {}
-@app.post('/api/logout')
-def logout(r:Request): r.session.clear(); return {}
-@app.get('/api/meta')
-def meta(r:Request):
-    u,(view,edit)=me(r)
-    return {'user':u,'role':users()[u]['role'],'view':view,'edit':edit,'tables':{t:{'pk':v[0],'date':v[2],'fields':v[3]} for t,v in T.items()}}
+def q(cursor, sql, args=()):
+    cursor.execute(sql, args)
+    return cursor.fetchall()
 
-def listing(c,t,p):
-    pk,_,date,fields=T[t]
-    cols=[x['Field'] for x in q(c,f'SHOW COLUMNS FROM {t}')]
-    sel=['t.*']; names=[]; where=['1=1']; args=[]
-    for col,ref in [('patient_id','patients'),('donor_patient_id','patients'),('mother_patient_id','patients'),('doctor_id','doctors'),('dept_id','departments')]:
-        if col in cols and col!=pk:
-            key='patient_id' if ref=='patients' else col
-            sub=f'(SELECT name FROM {ref} x WHERE x.{key}=t.{col})'
-            sel.append(f'{sub} AS {col}__name'); names.append(sub)
-    if p.get('q'):
-        where.append(f"CONCAT_WS(' ',{','.join(['t.'+x for x in cols]+names)}) LIKE %s"); args.append('%'+p['q']+'%')
-    if date and p.get('from'): where.append(f't.{date}>=%s'); args.append(p['from'])
-    if date and p.get('to'): where.append(f't.{date}<DATE_ADD(%s,INTERVAL 1 DAY)'); args.append(p['to'])
-    if p.get('dept') and 'dept_id' in cols: where.append('t.dept_id=%s'); args.append(p['dept'])
-    sort=p.get('sort') if p.get('sort') in cols else (date or pk)
-    way='ASC' if p.get('dir')=='asc' else 'DESC'
-    sql=f"SELECT {','.join(sel)} FROM {t} t WHERE {' AND '.join(where)}"
-    total=one(c,f'SELECT COUNT(*) n FROM ({sql}) z',args)['n']
-    if not p.get('export'):
-        sql_page=f' LIMIT 20 OFFSET {(max(1,int(p.get("page",1)))-1)*20}'
-    else: sql_page=''
-    rows=q(c,f'{sql} ORDER BY t.{sort} {way}{sql_page}',args)
-    if t=='blood_bank':
-        for x in rows:
-            if x['status']=='AVAILABLE' and x['expires_at']<=DT.now(): x['status']='EXPIRED'
-    return rows,total
+
+def one(cursor, sql, args=()):
+    rows = q(cursor, sql, args)
+    return rows[0] if rows else None
+
+
+def bad(message, code=400):
+    raise HTTPException(code, message)
+
+
+# -----------------------------------------------------------------------------
+# Application configuration
+# -----------------------------------------------------------------------------
+SHIFT = ["MORNING", "EVENING", "NIGHT"]
+GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
+SEX = ["Male", "Female"]
+
+D = "ref:departments"
+P = "ref:patients"
+DR = "ref:doctors"
+
+# Table definition: (primary key, id prefix, date column, fields)
+T = {
+    "patients": (
+        "patient_id",
+        "PAT",
+        None,
+        {
+            "name": "text",
+            "gender": SEX,
+            "age": "int",
+            "phone": "tel",
+            "blood_group": GROUPS,
+            "is_blood_donor": "bool",
+        },
+    ),
+    "appointments": (
+        "appointment_id",
+        "APT",
+        "appointment_date",
+        {
+            "patient_id": P,
+            "dept_id": D,
+            "doctor_id": DR,
+            "appointment_date": "datetime",
+            "status": ["SCHEDULED", "COMPLETED", "CANCELLED", "NO_SHOW"],
+        },
+    ),
+    "admissions": (
+        "admission_id",
+        "ADM",
+        "admission_date",
+        {
+            "patient_id": P,
+            "dept_id": D,
+            "doctor_id": DR,
+            "admission_date": "datetime",
+        },
+    ),
+    "discharges": (
+        "discharge_id",
+        "DIS",
+        "discharge_date",
+        {
+            "admission_id": "ref:admissions",
+            "discharge_date": "datetime",
+            "summary": "text",
+        },
+    ),
+    "births": (
+        "birth_id",
+        "BIR",
+        "birth_date",
+        {
+            "mother_patient_id": P,
+            "dept_id": D,
+            "birth_date": "datetime",
+            "baby_gender": SEX,
+            "weight_kg": "number",
+        },
+    ),
+    "deaths": (
+        "death_id",
+        "DTH",
+        "death_date",
+        {
+            "patient_id": P,
+            "admission_id": "ref:admissions",
+            "death_date": "datetime",
+            "cause": "text",
+        },
+    ),
+    "blood_bank": (
+        "blood_bank_id",
+        "BLD",
+        "collected_at",
+        {
+            "donor_patient_id": P,
+            "bags_count": "int",
+            "collected_at": "datetime",
+            "status": ["AVAILABLE", "USED", "EXPIRED"],
+        },
+    ),
+    "billing": (
+        "bill_id",
+        "BIL",
+        "billed_at",
+        {
+            "source_type": ["APPOINTMENT", "BIRTH", "DEATH", "DISCHARGE"],
+            "source_id": "text",
+            "amount_bdt": "number",
+            "payment_status": ["PENDING", "PARTIAL", "PAID"],
+        },
+    ),
+    "departments": (
+        "dept_id",
+        "DEP",
+        None,
+        {"name": "text", "floor": "int", "is_clinical": "bool"},
+    ),
+    "doctors": (
+        "doctor_id",
+        "DOC",
+        None,
+        {
+            "name": "text",
+            "dept_id": D,
+            "specialization": "text",
+            "phone": "tel",
+        },
+    ),
+    "nurses": (
+        "nurse_id",
+        "NUR",
+        None,
+        {
+            "name": "text",
+            "dept_id": D,
+            "shift": SHIFT,
+            "phone": "tel",
+        },
+    ),
+    "staff": (
+        "staff_id",
+        "STF",
+        None,
+        {
+            "name": "text",
+            "dept_id": D,
+            "role": "text",
+            "shift": SHIFT + ["FULL_TIME"],
+            "phone": "tel",
+        },
+    ),
+}
+
+ALL = list(T)
+
+# Role permissions: (tables that can be viewed, tables that can be changed)
+ROLES = {
+    "admin": (ALL, ALL),
+    "manager": (ALL, ["departments", "doctors", "nurses", "staff"]),
+    "receptionist": (
+        ["patients", "appointments", "admissions", "doctors", "departments"],
+        ["patients", "appointments", "admissions"],
+    ),
+    "doctor": (
+        [
+            "patients",
+            "appointments",
+            "admissions",
+            "discharges",
+            "births",
+            "deaths",
+            "doctors",
+            "departments",
+        ],
+        ["discharges", "births", "deaths"],
+    ),
+    "nurse": (
+        ["patients", "admissions", "births", "blood_bank", "doctors", "departments"],
+        ["births", "blood_bank"],
+    ),
+    "accountant": (["billing", "patients"], ["billing"]),
+}
+
+# Departments that only staff can belong to (matched by name).
+STAFF_ONLY = re.compile(
+    r"\s*(admin(istration)?|support)"
+    r"(\s*(and|&|/)\s*support)?"
+    r"(\s+(services?|department))?\s*",
+    re.I,
+)
+
+
+def hashpw(password, salt):
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode(),
+        bytes.fromhex(salt),
+        200000,
+    ).hex()
+
+
+def users():
+    if os.path.exists("users.json"):
+        with open("users.json", encoding="utf-8") as file:
+            return json.load(file)
+    return {}
+
+
+# -----------------------------------------------------------------------------
+# Authentication and authorization
+# -----------------------------------------------------------------------------
+app = FastAPI(docs_url=None, redoc_url=None)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=os.getenv("SECRET_KEY") or secrets.token_hex(32),
+    same_site="strict",
+    max_age=8 * 3600,
+)
+
+
+def me(request):
+    username = request.session.get("user")
+    if not username or username not in users():
+        bad("Please sign in", 401)
+
+    return username, ROLES[users()[username]["role"]]
+
+
+def need(request, table, write=False):
+    username, permissions = me(request)
+
+    if table not in T or table not in permissions[write]:
+        bad("Your role cannot do this", 403)
+
+    return username
+
+
+@app.post("/api/login")
+def login(request: Request, body: dict = Body(...)):
+    account = users().get(body.get("username", ""))
+
+    if not account or not secrets.compare_digest(
+        hashpw(str(body.get("password", "")), account["salt"]),
+        account["hash"],
+    ):
+        bad("Wrong username or password", 401)
+
+    request.session["user"] = body["username"]
+    return {}
+
+
+@app.post("/api/logout")
+def logout(request: Request):
+    request.session.clear()
+    return {}
+
+
+@app.get("/api/meta")
+def meta(request: Request):
+    username, (_, editable) = me(request)
+
+    tables = {
+        table: {
+            "pk": definition[0],
+            "date": definition[2],
+            "fields": definition[3],
+        }
+        for table, definition in T.items()
+    }
+
+    return {
+        "user": username,
+        "role": users()[username]["role"],
+        "view": me(request)[1][0],
+        "edit": editable,
+        "tables": tables,
+    }
+
+
+# -----------------------------------------------------------------------------
+# Database listing and lookup queries
+# -----------------------------------------------------------------------------
+def listing(cursor, table, params):
+    primary_key, _, date_column, _ = T[table]
+
+    columns = [
+        column["Field"]
+        for column in q(cursor, f"SHOW COLUMNS FROM {table}")
+    ]
+
+    select_columns = ["t.*"]
+    display_name_subqueries = []
+    conditions = ["1=1"]
+    arguments = []
+
+    reference_columns = (
+        ("patient_id", "patients"),
+        ("donor_patient_id", "patients"),
+        ("mother_patient_id", "patients"),
+        ("doctor_id", "doctors"),
+        ("dept_id", "departments"),
+    )
+
+    for column, reference_table in reference_columns:
+        if column in columns and column != primary_key:
+            reference_key = (
+                "patient_id" if reference_table == "patients" else column
+            )
+            name_subquery = (
+                f"(SELECT name FROM {reference_table} reference_row "
+                f"WHERE reference_row.{reference_key} = t.{column})"
+            )
+            select_columns.append(f"{name_subquery} AS {column}__name")
+            display_name_subqueries.append(name_subquery)
+
+    if params.get("q"):
+        searchable_columns = [f"t.{column}" for column in columns]
+        searchable_columns.extend(display_name_subqueries)
+
+        conditions.append(
+            "CONCAT_WS(' ', " + ", ".join(searchable_columns) + ") LIKE %s"
+        )
+        arguments.append("%" + params["q"] + "%")
+
+    if date_column and params.get("from"):
+        conditions.append(f"t.{date_column} >= %s")
+        arguments.append(params["from"])
+
+    if date_column and params.get("to"):
+        conditions.append(
+            f"t.{date_column} < DATE_ADD(%s, INTERVAL 1 DAY)"
+        )
+        arguments.append(params["to"])
+
+    if params.get("dept") and "dept_id" in columns:
+        conditions.append("t.dept_id = %s")
+        arguments.append(params["dept"])
+
+    sort_column = (
+        params["sort"]
+        if params.get("sort") in columns
+        else (date_column or primary_key)
+    )
+    sort_direction = "ASC" if params.get("dir") == "asc" else "DESC"
+
+    base_query = (
+        f"SELECT {', '.join(select_columns)} "
+        f"FROM {table} AS t "
+        f"WHERE {' AND '.join(conditions)}"
+    )
+
+    count_query = f"SELECT COUNT(*) AS n FROM ({base_query}) AS result"
+    total = one(cursor, count_query, arguments)["n"]
+
+    pagination = ""
+    if not params.get("export"):
+        page = max(1, int(params.get("page", 1)))
+        pagination = f" LIMIT 20 OFFSET {(page - 1) * 20}"
+
+    final_query = (
+        f"{base_query} "
+        f"ORDER BY t.{sort_column} {sort_direction}"
+        f"{pagination}"
+    )
+    rows = q(cursor, final_query, arguments)
+
+    if table == "blood_bank":
+        for row in rows:
+            if (
+                row["status"] == "AVAILABLE"
+                and row["expires_at"] <= DT.now()
+            ):
+                row["status"] = "EXPIRED"
+
+    return rows, total
 
 @app.get('/api/data/{t}')
 def data(t:str,r:Request):
@@ -114,7 +449,7 @@ def data(t:str,r:Request):
     return {'rows':rows,'total':total}
 
 @app.get('/api/lookup/{t}')
-def lookup(t:str,r:Request,dept:str='',gender:str=''):
+def lookup(t:str,r:Request,dept:str='',gender:str='',staff:bool=False):
     u,(view,edit)=me(r)
     if t not in ('patients','doctors','departments','admissions') or not (t in view or any('ref:'+t in T[e][3].values() for e in edit)): bad('Not allowed',403)
     pk=T[t][0]
@@ -123,10 +458,12 @@ def lookup(t:str,r:Request,dept:str='',gender:str=''):
             return q(c,"SELECT a.admission_id id, CONCAT(p.name,' (',a.status,')') label FROM admissions a JOIN patients p USING(patient_id) ORDER BY a.status<>'ADMITTED', a.admission_date DESC")
         w,a=('WHERE dept_id=%s',[dept]) if dept and t=='doctors' else ('',[])
         if gender and t=='patients': w,a='WHERE gender=%s',[gender]
-        return q(c,f'SELECT {pk} id, name label FROM {t} {w} ORDER BY name',a)
+        rows=q(c,f'SELECT {pk} id, name label FROM {t} {w} ORDER BY name',a)
+        if t=='departments' and not staff: rows=[x for x in rows if not STAFF_ONLY.fullmatch(x['label'])]
+        return rows
 
 def check(c,t,d,old):
-    """Business rules. May add derived columns to d."""
+
     now=DT.now()
     when=lambda k: DT.fromisoformat(str(d[k]))
     def patient(i): return one(c,'SELECT * FROM patients WHERE patient_id=%s',[i]) or bad('Patient not found')
@@ -137,6 +474,9 @@ def check(c,t,d,old):
         if isinstance(v,list) and d[k] not in v: bad(f'Invalid {k}')
         if v=='int' and int(d[k])<0: bad(f'{k} cannot be negative')
     oid=old[T[t][0]] if old else ''
+    if t!='staff' and 'dept_id' in T[t][3]:
+        x=one(c,'SELECT name FROM departments WHERE dept_id=%s',[d['dept_id']])
+        if x and STAFF_ONLY.fullmatch(x['name']): bad('Only staff can be assigned to that department')
     if t in('appointments','admissions'):
         p=patient(d['patient_id']); at=when(t[:-1]+'_date'); alive(p,at)
         if not one(c,'SELECT 1 x FROM doctors WHERE doctor_id=%s AND dept_id=%s',[d['doctor_id'],d['dept_id']]): bad('That doctor is not in the selected department')
@@ -286,10 +626,5 @@ def stats(r:Request):
             if t in view: out['lists'][title]=q(c,sql)
     return out
 
-if __name__=='__main__':
-    if len(sys.argv)==4 and sys.argv[1]=='adduser' and sys.argv[3] in ROLES:
-        import getpass
-        u=users(); salt=secrets.token_hex(16); u[sys.argv[2]]={'role':sys.argv[3],'salt':salt,'hash':hashpw(getpass.getpass(),salt)}
-        json.dump(u,open('users.json','w')); print('Saved')
-    else: print('Usage: python app.py adduser NAME '+'|'.join(ROLES))
-app.mount('/',StaticFiles(directory=os.path.join(os.path.dirname(__file__),'static'),html=True))
+
+
