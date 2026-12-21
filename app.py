@@ -626,5 +626,10 @@ def stats(r:Request):
             if t in view: out['lists'][title]=q(c,sql)
     return out
 
-
-
+if __name__=='__main__':
+    if len(sys.argv)==4 and sys.argv[1]=='adduser' and sys.argv[3] in ROLES:
+        import getpass
+        u=users(); salt=secrets.token_hex(16); u[sys.argv[2]]={'role':sys.argv[3],'salt':salt,'hash':hashpw(getpass.getpass(),salt)}
+        json.dump(u,open('users.json','w')); print('Saved')
+    else: print('Usage: python app.py adduser NAME '+'|'.join(ROLES))
+app.mount('/',StaticFiles(directory=os.path.join(os.path.dirname(__file__),'static'),html=True))
